@@ -18,7 +18,7 @@ api.interceptors.response.use((response) => response, (error) => {
   return Promise.reject(error);
 });
 const formatSize = (bytes = 0) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
-const cleanAnswer = (value = '') => value.replace(/\s*\[[^\]\n]+,\s*(?:p(?:age)?\.?\s*:?\s*)\d+\]\s*(?:\.{1,3}|�+)?/gi, '').trim();
+const cleanAnswer = (value = '') => value.replace(/\s*\[[^\]]*?\bpages?\s*:?\s*\d+(?:\s*(?:,|and)\s*\d+)*[^\]]*\][.!]?/gi, '').trim();
 const cleanStreamAnswer = (value = '') => {
   const cleaned = cleanAnswer(value);
   const openBracket = cleaned.lastIndexOf('[');
@@ -328,13 +328,7 @@ function DocumentCard({ doc, selected, onSelect, onSummarize, onDelete }) {
 function Message({ message, selectedDocs = [], notify, onAskAgain, busy = false }) {
   const assistant = message.role === 'assistant'; const content = cleanAnswer(message.content || '');
   if (!assistant) return <div className="user-row"><div className="user-message-wrap"><div className="user-question-line"><div className="user-bubble">{content}</div><button className="ask-again-button" type="button" title="Ask again" aria-label="Ask again" disabled={busy} onClick={onAskAgain}>{busy ? <LoaderCircle className="spin" size={15} /> : <RotateCcw size={15} />}</button></div>{/^summarize\b/i.test(content) && selectedDocs[0] && <div className="attached-file-chip"><FileText size={12} />{selectedDocs[0].originalName}<span>{formatSize(selectedDocs[0].fileSize)}</span></div>}</div></div>;
-  const citations = new Map();
-  (Array.isArray(message.sources) ? message.sources : []).forEach((source) => {
-    if (!source?.documentName || source.page == null) return;
-    if (!citations.has(source.documentName)) citations.set(source.documentName, new Set());
-    citations.get(source.documentName).add(source.page);
-  });
-  return <article className="assistant-row"><div className="assistant-avatar"><Bot size={17} /></div><div className="assistant-content"><div className="assistant-label">DOCUMIND <span>·</span> ANSWER</div><div className="markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]} components={{ pre: CodeBlock }}>{content}</ReactMarkdown></div>{citations.size > 0 && <div className="answer-citations"><span>{citations.size > 1 ? 'Sources: ' : 'Citation: '}</span>{[...citations].map(([name, pages]) => <span className="citation-document" key={name}>{name} {[...pages].map((page) => `Page ${page}`).join(', ')}</span>)}</div>}<div className="message-tools"><button className="message-tool" onClick={() => navigator.clipboard.writeText(content).then(() => notify('Answer copied'))}><Copy size={14} /> Copy</button><DownloadButton text={content} /></div></div></article>;
+  return <article className="assistant-row"><div className="assistant-avatar"><Bot size={17} /></div><div className="assistant-content"><div className="assistant-label">DOCUMIND <span>·</span> ANSWER</div><div className="markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]} components={{ pre: CodeBlock }}>{content}</ReactMarkdown></div><div className="message-tools"><button className="message-tool" onClick={() => navigator.clipboard.writeText(content).then(() => notify('Answer copied'))}><Copy size={14} /> Copy</button><DownloadButton text={content} /></div></div></article>;
 }
 
 function CodeBlock({ children }) {
