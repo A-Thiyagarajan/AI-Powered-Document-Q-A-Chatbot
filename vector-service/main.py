@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 import faiss
+import httpx
 import numpy as np
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
-from sentence_transformers import SentenceTransformer
 
 
 # ---------------------------------------------------------
@@ -26,6 +26,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 SERVICE_TOKEN = os.getenv("VECTOR_SERVICE_TOKEN", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 DATA_SETTING = Path(os.getenv("FAISS_DATA_DIR", "./faiss_data"))
 DATA = DATA_SETTING if DATA_SETTING.is_absolute() else BASE_DIR / DATA_SETTING
@@ -35,9 +36,12 @@ DATA.mkdir(parents=True, exist_ok=True)
 INDEX_FILE = DATA / "index.faiss"
 META_FILE = DATA / "metadata.json"
 
-MODEL_NAME = os.getenv(
-    "EMBEDDING_MODEL",
-    "sentence-transformers/all-MiniLM-L6-v2"
+MODEL_NAME = "gemini-embedding-001"
+DIMENSION = 384
+
+GEMINI_EMBEDDING_URL = (
+    "https://generativelanguage.googleapis.com/"
+    "v1beta/models/gemini-embedding-001:batchEmbedContents"
 )
 
 RELEVANCE_THRESHOLD = float(
@@ -50,8 +54,30 @@ SHORT_QUERY_THRESHOLD = float(
 
 MAX_TOP_K = 20
 MAX_SEMANTIC_CANDIDATES = 60
+EMBEDDING_BATCH_SIZE = 50
 
 TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+
+
+# ---------------------------------------------------------
+# VALIDATE CONFIGURATION
+# ---------------------------------------------------------
+
+if not GEMINI_API_KEY:
+    raise RuntimeError(
+        "GEMINI_API_KEY is missing. "
+        "Configure it in the environment or vector-service/.env"
+    )
+
+print(
+    f"[VECTOR] Using embedding model: {MODEL_NAME}",
+    flush=True
+)
+
+print(
+    f"[VECTOR] Embedding dimension: {DIMENSION}",
+    flush=True
+)
 
 
 # ---------------------------------------------------------
@@ -74,14 +100,6 @@ STOP_WORDS = {
 # ---------------------------------------------------------
 # SYNONYM / KEYWORD NORMALIZATION
 # ---------------------------------------------------------
-
-# Words with similar meanings are mapped to a common
-# searchable concept.
-#
-# Example:
-# educational qualification -> education
-# academic background       -> education
-# degree                    -> education
 
 SYNONYM_MAP = {
     # Education
@@ -134,35 +152,16 @@ SYNONYM_MAP = {
 
 
 def normalize_token(token: str) -> str:
-    """
-    Normalize words so synonyms use the same keyword.
-
-    Examples:
-        educational -> education
-        qualification -> education
-        degree -> education
-        internships -> experience
-    """
-
     token = token.lower().strip()
-
     return SYNONYM_MAP.get(token, token)
 
 
 def tokenize(text: str) -> Set[str]:
-    """
-    Extract searchable keywords.
-
-    Preserves short technical terms:
-        AI, ML, C, R, Java, SVG, CGPA
-    """
-
     raw_tokens = TOKEN_RE.findall(text or "")
 
     normalized = set()
 
     for token in raw_tokens:
-
         token = token.lower()
 
         if token in STOP_WORDS:
@@ -219,29 +218,6 @@ def diagnostic_snippet(
 
 
 # ---------------------------------------------------------
-# LOAD EMBEDDING MODEL ONCE
-# ---------------------------------------------------------
-
-print(
-    f"[VECTOR] Loading embedding model: {MODEL_NAME}",
-    flush=True
-)
-
-model_load_started = time.perf_counter()
-
-model = SentenceTransformer(MODEL_NAME)
-
-dimension = model.get_sentence_embedding_dimension()
-
-print(
-    f"[VECTOR] Model ready in "
-    f"{(time.perf_counter() - model_load_started) * 1000:.2f} ms; "
-    f"dimension={dimension}",
-    flush=True
-)
-
-
-# ---------------------------------------------------------
 # THREAD LOCKS
 # ---------------------------------------------------------
 
@@ -250,31 +226,178 @@ embedding_lock = threading.Lock()
 
 
 # ---------------------------------------------------------
+# GEMINI EMBEDDING GENERATION
+# ---------------------------------------------------------
+
+def embed_texts(texts: List[str]) -> np.ndarray:
+    """
+    Generate normalized 384-dimensional embeddings
+    using Google's gemini-embedding-001 model.
+
+    Supports batch embedding for document ingestion.
+    """
+
+    if not texts:
+        return np.empty(
+            (0, DIMENSION),
+            dtype="float32"
+        )
+
+    all_vectors = []
+
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json"
+    }
+
+    try:
+
+        with httpx.Client(timeout=90.0) as client:
+
+            for start in range(
+                0,
+                len(texts),
+                EMBEDDING_BATCH_SIZE
+            ):
+
+                batch = texts[
+                    start:start + EMBEDDING_BATCH_SIZE
+                ]
+
+                requests = [
+                    {
+                        "model": f"models/{MODEL_NAME}",
+                        "content": {
+                            "parts": [
+                                {"text": text}
+                            ]
+                        },
+                        "outputDimensionality": DIMENSION
+                    }
+                    for text in batch
+                ]
+
+                response = client.post(
+                    GEMINI_EMBEDDING_URL,
+                    headers=headers,
+                    json={
+                        "requests": requests
+                    }
+                )
+
+                if response.status_code != 200:
+
+                    print(
+                        "[GEMINI] API error:",
+                        response.text[:1000],
+                        flush=True
+                    )
+
+                    raise RuntimeError(
+                        "Gemini embedding API returned "
+                        f"HTTP {response.status_code}"
+                    )
+
+                data = response.json()
+
+                embeddings = data.get("embeddings", [])
+
+                if len(embeddings) != len(batch):
+                    raise RuntimeError(
+                        "Gemini returned an unexpected "
+                        "number of embeddings"
+                    )
+
+                for item in embeddings:
+
+                    values = item.get("values", [])
+
+                    if len(values) != DIMENSION:
+                        raise RuntimeError(
+                            "Embedding dimension mismatch. "
+                            f"Expected {DIMENSION}, "
+                            f"received {len(values)}"
+                        )
+
+                    all_vectors.append(values)
+
+    except httpx.TimeoutException as exc:
+
+        raise RuntimeError(
+            "Gemini embedding request timed out"
+        ) from exc
+
+    except httpx.HTTPError as exc:
+
+        raise RuntimeError(
+            f"Gemini connection error: {exc}"
+        ) from exc
+
+    except (ValueError, KeyError, TypeError) as exc:
+
+        raise RuntimeError(
+            f"Invalid Gemini embedding response: {exc}"
+        ) from exc
+
+    vectors = np.asarray(
+        all_vectors,
+        dtype="float32"
+    )
+
+    if vectors.shape != (len(texts), DIMENSION):
+        raise RuntimeError(
+            f"Invalid embedding shape: {vectors.shape}"
+        )
+
+    # Normalize embeddings so FAISS inner-product search
+    # behaves like cosine similarity.
+    faiss.normalize_L2(vectors)
+
+    return vectors
+
+
+# ---------------------------------------------------------
 # LOAD FAISS INDEX AND METADATA
 # ---------------------------------------------------------
 
 if INDEX_FILE.exists():
-    index = faiss.read_index(str(INDEX_FILE))
+
+    index = faiss.read_index(
+        str(INDEX_FILE)
+    )
+
 else:
-    index = faiss.IndexFlatIP(dimension)
+
+    index = faiss.IndexFlatIP(DIMENSION)
+
 
 if META_FILE.exists():
+
     metadata = json.loads(
         META_FILE.read_text(encoding="utf-8")
     )
+
 else:
+
     metadata = []
 
-if not isinstance(metadata, list):
-    raise RuntimeError("metadata.json must contain a JSON array")
 
-if index.d != dimension or index.ntotal != len(metadata):
+if not isinstance(metadata, list):
     raise RuntimeError(
-        f"FAISS/metadata mismatch: "
+        "metadata.json must contain a JSON array"
+    )
+
+
+if (
+    index.d != DIMENSION
+    or index.ntotal != len(metadata)
+):
+    raise RuntimeError(
+        "FAISS/metadata mismatch: "
         f"index={index.ntotal}, "
         f"metadata={len(metadata)}, "
         f"dimension={index.d}, "
-        f"expected={dimension}"
+        f"expected={DIMENSION}"
     )
 
 
@@ -304,11 +427,14 @@ def cache_document(
     vectors: np.ndarray
 ) -> None:
 
-    doc_index = faiss.IndexFlatIP(dimension)
+    doc_index = faiss.IndexFlatIP(DIMENSION)
 
     if len(vectors):
         doc_index.add(
-            np.asarray(vectors, dtype="float32")
+            np.asarray(
+                vectors,
+                dtype="float32"
+            )
         )
 
     document_indexes[document_id] = doc_index
@@ -319,7 +445,9 @@ def cache_document(
 
     for local_index, chunk in enumerate(chunks):
 
-        terms = tokenize(chunk.get("text", ""))
+        terms = tokenize(
+            chunk.get("text", "")
+        )
 
         per_chunk_terms.append(terms)
 
@@ -339,7 +467,10 @@ def cache_document(
 
 def remove_cached_document(document_id: str) -> None:
 
-    old_terms = document_terms.pop(document_id, [])
+    old_terms = document_terms.pop(
+        document_id,
+        []
+    )
 
     for terms in old_terms:
 
@@ -354,9 +485,15 @@ def remove_cached_document(document_id: str) -> None:
                 if not docs:
                     term_postings.pop(term, None)
 
-    document_indexes.pop(document_id, None)
+    document_indexes.pop(
+        document_id,
+        None
+    )
 
-    chunks_by_document.pop(document_id, None)
+    chunks_by_document.pop(
+        document_id,
+        None
+    )
 
 
 # ---------------------------------------------------------
@@ -392,7 +529,11 @@ def rebuild_document_caches() -> None:
             dtype="float32"
         )
 
-        cache_document(doc_id, chunks, vectors)
+        cache_document(
+            doc_id,
+            chunks,
+            vectors
+        )
 
     print(
         f"[VECTOR] Restored {len(document_indexes)} documents "
@@ -410,7 +551,7 @@ rebuild_document_caches()
 
 app = FastAPI(
     title="DocuMind AI Vector Service",
-    version="1.3.0"
+    version="2.0.0"
 )
 
 
@@ -456,13 +597,22 @@ def persist() -> None:
         )
 
         metadata_temp.write_text(
-            json.dumps(metadata, ensure_ascii=False),
+            json.dumps(
+                metadata,
+                ensure_ascii=False
+            ),
             encoding="utf-8"
         )
 
-        os.replace(index_temp, INDEX_FILE)
+        os.replace(
+            index_temp,
+            INDEX_FILE
+        )
 
-        os.replace(metadata_temp, META_FILE)
+        os.replace(
+            metadata_temp,
+            META_FILE
+        )
 
     finally:
 
@@ -503,10 +653,15 @@ class Search(BaseModel):
     query: str
     owner_id: str
 
-    # Empty means search all indexed documents.
-    document_ids: List[str] = Field(default_factory=list)
+    document_ids: List[str] = Field(
+        default_factory=list
+    )
 
-    top_k: int = Field(default=5, ge=1, le=MAX_TOP_K)
+    top_k: int = Field(
+        default=5,
+        ge=1,
+        le=MAX_TOP_K
+    )
 
 
 # ---------------------------------------------------------
@@ -523,7 +678,7 @@ def health():
             "vectors": index.ntotal,
             "documents": len(document_indexes),
             "model": MODEL_NAME,
-            "dimension": dimension,
+            "dimension": DIMENSION,
             "relevance_threshold": RELEVANCE_THRESHOLD,
             "short_query_threshold": SHORT_QUERY_THRESHOLD,
             "keyword_normalization": True
@@ -563,16 +718,29 @@ def ingest(
             detail="Invalid chunk metadata or empty text"
         )
 
+    # -----------------------------------------------------
+    # GEMINI EMBEDDINGS
+    # -----------------------------------------------------
+
     embed_started = time.perf_counter()
 
-    with embedding_lock:
+    try:
 
-        vectors = model.encode(
-            [chunk.text for chunk in body.chunks],
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False
-        ).astype("float32")
+        with embedding_lock:
+
+            vectors = embed_texts(
+                [
+                    chunk.text
+                    for chunk in body.chunks
+                ]
+            )
+
+    except RuntimeError as exc:
+
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
 
     embed_ms = (
         time.perf_counter() - embed_started
@@ -595,18 +763,33 @@ def ingest(
 
     if vectors.shape != (
         len(body.chunks),
-        dimension
+        DIMENSION
     ):
         raise HTTPException(
             status_code=500,
-            detail="Embedding dimensions do not match the FAISS index"
+            detail="Embedding dimensions do not match FAISS index"
         )
+
+    # -----------------------------------------------------
+    # UPDATE FAISS INDEX
+    # -----------------------------------------------------
 
     with data_lock:
 
-        existing_owners = {item.get("owner_id") for item in metadata if item["document_id"] == body.document_id}
-        if existing_owners and existing_owners != {body.owner_id}:
-            raise HTTPException(status_code=403, detail="Document belongs to another account")
+        existing_owners = {
+            item.get("owner_id")
+            for item in metadata
+            if item["document_id"] == body.document_id
+        }
+
+        if (
+            existing_owners
+            and existing_owners != {body.owner_id}
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Document belongs to another account"
+            )
 
         keep_positions = [
             i
@@ -620,14 +803,14 @@ def ingest(
                 for i in keep_positions
             ],
             dtype="float32"
-        ).reshape(-1, dimension)
+        ).reshape(-1, DIMENSION)
 
         kept_metadata = [
             metadata[i]
             for i in keep_positions
         ]
 
-        replacement = faiss.IndexFlatIP(dimension)
+        replacement = faiss.IndexFlatIP(DIMENSION)
 
         if len(kept_vectors):
             replacement.add(kept_vectors)
@@ -638,7 +821,9 @@ def ingest(
 
         metadata = kept_metadata + new_metadata
 
-        remove_cached_document(body.document_id)
+        remove_cached_document(
+            body.document_id
+        )
 
         cache_document(
             body.document_id,
@@ -707,15 +892,23 @@ def search(
             selected_ids = [
                 doc_id
                 for doc_id in requested_ids
-                if doc_id in document_indexes and any(
-                    item.get("document_id") == doc_id and item.get("owner_id") == body.owner_id
-                    for item in metadata
+                if (
+                    doc_id in document_indexes
+                    and any(
+                        item.get("document_id") == doc_id
+                        and item.get("owner_id") == body.owner_id
+                        for item in metadata
+                    )
                 )
             ]
 
         else:
 
-            selected_ids = list({item["document_id"] for item in metadata if item.get("owner_id") == body.owner_id})
+            selected_ids = list({
+                item["document_id"]
+                for item in metadata
+                if item.get("owner_id") == body.owner_id
+            })
 
         selected = [
 
@@ -734,7 +927,10 @@ def search(
 
         for term in query_terms:
 
-            postings = term_postings.get(term, {})
+            postings = term_postings.get(
+                term,
+                {}
+            )
 
             for doc_id, local_indexes in postings.items():
 
@@ -772,19 +968,23 @@ def search(
         }
 
     # -----------------------------------------------------
-    # QUERY EMBEDDING
+    # QUERY EMBEDDING USING GEMINI
     # -----------------------------------------------------
 
     embed_started = time.perf_counter()
 
-    with embedding_lock:
+    try:
 
-        query_vector = model.encode(
-            [query],
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False
-        ).astype("float32")
+        with embedding_lock:
+
+            query_vector = embed_texts([query])
+
+    except RuntimeError as exc:
+
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
 
     embedding_ms = (
         time.perf_counter() - embed_started
@@ -796,7 +996,10 @@ def search(
 
     faiss_started = time.perf_counter()
 
-    semantic_scores: Dict[Tuple[str, int], float] = {}
+    semantic_scores: Dict[
+        Tuple[str, int],
+        float
+    ] = {}
 
     for doc_id, doc_index, chunks, _ in selected:
 
@@ -805,7 +1008,11 @@ def search(
 
         scores, local_indexes = doc_index.search(
             query_vector,
-            min(max(body.top_k * 4, 12), MAX_SEMANTIC_CANDIDATES, doc_index.ntotal)
+            min(
+                max(body.top_k * 4, 12),
+                MAX_SEMANTIC_CANDIDATES,
+                doc_index.ntotal
+            )
         )
 
         for score, local_index in zip(
@@ -829,26 +1036,34 @@ def search(
 
     process_started = time.perf_counter()
 
-    candidates = set(semantic_scores.keys())
+    candidates = set(
+        semantic_scores.keys()
+    )
 
     for doc_id, local_indexes in lexical_hits.items():
 
         for local_index in local_indexes:
-            candidates.add((doc_id, local_index))
+            candidates.add(
+                (doc_id, local_index)
+            )
 
     chunk_lookup = {
         doc_id: (chunks, terms)
         for doc_id, _, chunks, terms in selected
     }
 
-    # Weight rare query terms more than broad words. This helps exact names,
-    # IDs, domains and project terms outrank common words such as "link".
     selected_id_set = set(selected_ids)
-    total_selected_chunks = sum(len(chunks) for _, _, chunks, _ in selected)
+
+    total_selected_chunks = sum(
+        len(chunks)
+        for _, _, chunks, _ in selected
+    )
+
     document_frequency = {
         term: sum(
             len(local_indexes)
-            for doc_id, local_indexes in term_postings.get(term, {}).items()
+            for doc_id, local_indexes
+            in term_postings.get(term, {}).items()
             if doc_id in selected_id_set
         )
         for term in query_terms
@@ -856,18 +1071,32 @@ def search(
 
     term_weights = {
         term: 1.0 + math.log1p(
-            (total_selected_chunks - document_frequency[term] + 0.5)
-            / (document_frequency[term] + 0.5)
+            (
+                total_selected_chunks
+                - document_frequency[term]
+                + 0.5
+            )
+            / (
+                document_frequency[term]
+                + 0.5
+            )
         )
         for term in query_terms
     }
-    total_query_weight = sum(term_weights.values()) or 1.0
+
+    total_query_weight = (
+        sum(term_weights.values()) or 1.0
+    )
+
     normalized_query_tokens = [
         normalize_token(token.lower())
         for token in TOKEN_RE.findall(query)
         if token.lower() not in STOP_WORDS
     ]
-    normalized_query_phrase = " ".join(normalized_query_tokens)
+
+    normalized_query_phrase = " ".join(
+        normalized_query_tokens
+    )
 
     evaluated = []
     rejected = []
@@ -875,7 +1104,10 @@ def search(
     short_query = len(query_terms) <= 2
 
     semantic_threshold = (
-        max(RELEVANCE_THRESHOLD, SHORT_QUERY_THRESHOLD)
+        max(
+            RELEVANCE_THRESHOLD,
+            SHORT_QUERY_THRESHOLD
+        )
         if short_query
         else RELEVANCE_THRESHOLD
     )
@@ -888,20 +1120,28 @@ def search(
 
         chunks, terms_by_chunk = chunk_lookup[doc_id]
 
-        if local_index < 0 or local_index >= len(chunks):
+        if (
+            local_index < 0
+            or local_index >= len(chunks)
+        ):
             continue
 
         chunk = chunks[local_index]
 
         chunk_terms = terms_by_chunk[local_index]
 
-        matching_terms = query_terms.intersection(chunk_terms)
+        matching_terms = query_terms.intersection(
+            chunk_terms
+        )
 
         coverage = (
-            len(matching_terms) / max(1, len(query_terms))
+            len(matching_terms)
+            / max(1, len(query_terms))
         )
+
         weighted_coverage = sum(
-            term_weights[term] for term in matching_terms
+            term_weights[term]
+            for term in matching_terms
         ) / total_query_weight
 
         raw_chunk_tokens = [
@@ -925,11 +1165,6 @@ def search(
         # -------------------------------------------------
         # KEYWORD ACCEPTANCE
         # -------------------------------------------------
-
-        # One normalized keyword is enough for a short query.
-        #
-        # For longer queries, at least half of the concepts
-        # must match the document chunk.
 
         lexical_match = (
             bool(matching_terms)
@@ -983,8 +1218,16 @@ def search(
 
         combined_score = (
             semantic_score
-            + (0.45 * weighted_coverage if lexical_match else 0)
-            + (0.1 if exact_phrase else 0)
+            + (
+                0.45 * weighted_coverage
+                if lexical_match
+                else 0
+            )
+            + (
+                0.1
+                if exact_phrase
+                else 0
+            )
         )
 
         entry = {
@@ -1009,7 +1252,9 @@ def search(
         (
             entry
             for entry in evaluated
-            if not entry["match_reason"].startswith("Rejected:")
+            if not entry["match_reason"].startswith(
+                "Rejected:"
+            )
         ),
         key=lambda entry: entry["combined_score"],
         reverse=True
@@ -1040,7 +1285,10 @@ def search(
         flush=True
     )
 
-    print(f"Query: {query!r}", flush=True)
+    print(
+        f"Query: {query!r}",
+        flush=True
+    )
 
     print(
         f"Normalized query terms: {sorted(query_terms)}",
@@ -1131,7 +1379,9 @@ def search(
         "results": accepted_results,
         "diagnostics": {
             "query_terms": sorted(query_terms),
-            "embedding_dimensions": int(query_vector.shape[1]),
+            "embedding_dimensions": int(
+                query_vector.shape[1]
+            ),
             "semantic_threshold": semantic_threshold,
             "selected_documents": len(selected),
             "candidates_evaluated": len(evaluated),
@@ -1160,9 +1410,20 @@ def document_chunks(
 
     with data_lock:
 
-        owned_chunks = [item for item in chunks_by_document.get(document_id, []) if item.get("owner_id") == owner_id]
+        owned_chunks = [
+            item
+            for item in chunks_by_document.get(
+                document_id,
+                []
+            )
+            if item.get("owner_id") == owner_id
+        ]
+
         if not owned_chunks:
-            raise HTTPException(status_code=404, detail="Document not found")
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found"
+            )
 
         chunks = [
             chunk.copy()
@@ -1196,13 +1457,23 @@ def delete(
 
     with data_lock:
 
-        if not any(item.get("document_id") == document_id and item.get("owner_id") == owner_id for item in metadata):
-            raise HTTPException(status_code=404, detail="Document not found")
+        if not any(
+            item.get("document_id") == document_id
+            and item.get("owner_id") == owner_id
+            for item in metadata
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found"
+            )
 
         keep_positions = [
             i
             for i, item in enumerate(metadata)
-            if not (item["document_id"] == document_id and item.get("owner_id") == owner_id)
+            if not (
+                item["document_id"] == document_id
+                and item.get("owner_id") == owner_id
+            )
         ]
 
         removed = len(metadata) - len(keep_positions)
@@ -1213,9 +1484,9 @@ def delete(
                 for i in keep_positions
             ],
             dtype="float32"
-        ).reshape(-1, dimension)
+        ).reshape(-1, DIMENSION)
 
-        replacement = faiss.IndexFlatIP(dimension)
+        replacement = faiss.IndexFlatIP(DIMENSION)
 
         if len(kept_vectors):
             replacement.add(kept_vectors)
