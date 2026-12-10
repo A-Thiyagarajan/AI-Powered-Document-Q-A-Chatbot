@@ -18,7 +18,7 @@ api.interceptors.response.use((response) => response, (error) => {
   return Promise.reject(error);
 });
 const formatSize = (bytes = 0) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
-const cleanAnswer = (value = '') => value.replace(/\s*\[[^\]\n]+,\s*(?:p(?:age)?\.?\s*)\d+\]\s*(?:\\:)?(?:\.{3,}|…+)?/gi, '').trim();
+const cleanAnswer = (value = '') => value.replace(/\s*\[[^\]\n]+,\s*(?:p(?:age)?\.?\s*:?\s*)\d+\]\s*(?:\.{1,3}|…+)?/gi, '').trim();
 const cleanStreamAnswer = (value = '') => {
   const cleaned = cleanAnswer(value);
   const openBracket = cleaned.lastIndexOf('[');
