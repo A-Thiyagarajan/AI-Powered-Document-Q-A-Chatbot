@@ -2,6 +2,8 @@
 
 DocuMind lets you upload documents and ask questions about their contents. It searches the documents for relevant passages, then uses Google Gemini to write an answer grounded in those passages.
 
+Website Link: https://documind-chatbot.vercel.app
+
 ## Why DocuMind?
 
 Finding a detail in a long document can take time. With DocuMind, you can upload files to your private account, ask questions in everyday language, and get answers based on the text that was indexed. You can also request a summary.
