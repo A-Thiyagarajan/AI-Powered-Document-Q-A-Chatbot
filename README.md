@@ -66,7 +66,7 @@ The Express backend coordinates the services. Uploaded files are stored on the b
 
 1. Create an account or sign in.
 2. Upload a PDF, DOCX, or TXT file.
-3. The backend extracts text. PDF pages are tracked; DOCX and TXT content is treated as page 1.
+3. The backend extracts text. PDFs with little selectable text use Gemini OCR, with page numbers retained; DOCX and TXT content is treated as page 1.
 4. The backend splits the text into overlapping chunks.
 5. The vector service asks Gemini Embedding API to convert each chunk into a numeric vector.
 6. FAISS indexes the vectors, along with the chunk information needed to retrieve the text later.
@@ -252,6 +252,6 @@ The backend is an API service and does not define a homepage at `/`. Opening the
 | Upload or indexing fails | Confirm the vector service is running, both services have the same `VECTOR_SERVICE_TOKEN`, and `GEMINI_API_KEY` is valid in both `.env` files. |
 | Browser reports a CORS or network error | Check that `VITE_API_URL` ends in `/api` and `FRONTEND_ORIGIN` matches the frontend origin. Restart the affected services after changing environment variables. |
 | File is rejected | Upload a PDF, DOCX, or TXT file with a matching file type. The default maximum is 25 MB per file. |
-| A scanned PDF has no searchable text | PDF text is extracted from its text layer. OCR is not included, so scanned or image-only PDFs need OCR before their text can be indexed. |
+| A scanned PDF has no searchable text | The backend uses the configured Gemini API key to OCR scanned PDFs during indexing. Check that `GEMINI_API_KEY` is valid and that the selected Gemini model supports PDF input. |
 | Port is already in use | Stop the other process using the port, or set the backend `PORT` to a free port and update `VITE_API_URL` to match. |
 

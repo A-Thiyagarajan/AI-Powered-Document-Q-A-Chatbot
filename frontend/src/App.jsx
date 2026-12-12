@@ -52,7 +52,7 @@ function DownloadButton({ text }) {
 }
 
 export default function App() {
-  const { user, signOut } = useAuth();
+  const { user, signOut, openSignIn } = useAuth();
   const [documents, setDocuments] = useState([]);
   const [conversations, setConversations] = useState([]);
   const [selected, setSelected] = useState([]);
@@ -76,17 +76,24 @@ export default function App() {
   const fileInput = useRef(null);
   const messageEnd = useRef(null);
   const requestInFlight = useRef(false);
+  const workspaceGeneration = useRef(0);
 
   const notify = (message) => { setToast(message); window.setTimeout(() => setToast(''), 3200); };
-  async function refresh() {
+  async function refresh(generation = workspaceGeneration.current) {
     try {
       const [docs, chats, health] = await Promise.all([api.get('/documents'), api.get('/chat/history'), api.get('/health')]);
+      if (generation !== workspaceGeneration.current) return;
       setDocuments(docs.data); setConversations(chats.data);
       setApiOnline(Boolean(health.data?.ok));
       setSelected((current) => current.filter((id) => docs.data.some((doc) => doc.documentId === id && doc.processingStatus === 'Indexed')));
-    } catch (e) { setApiOnline(false); setError(e.response?.data?.error || 'Could not connect to the DocuMind API.'); }
+    } catch (e) { if (generation !== workspaceGeneration.current) return; setApiOnline(false); setError(e.response?.data?.error || 'Could not connect to the DocuMind API.'); }
   }
-  useEffect(() => { refresh(); }, []);
+  useEffect(() => {
+    const generation = ++workspaceGeneration.current;
+    setDocuments([]); setConversations([]); setSelected([]); setConversationId(null);
+    setMessages([]); setQuestion(''); setSection('chat'); setError('');
+    refresh(generation);
+  }, [user?.id, user?.guest]);
   useEffect(() => { messageEnd.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, busy]);
   useEffect(() => {
     if (section === 'chat' && selected.length && !messages.length) {
@@ -281,7 +288,7 @@ export default function App() {
       </div>
     </aside>
 
-    <main className="main-area"><header className="topbar"><button className="quiet-icon mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open navigation"><Menu size={19} /></button><div className="breadcrumb"><span>Workspace</span><span className="breadcrumb-slash">/</span><b>{section === 'documents' ? 'Documents' : conversationId ? 'Conversation' : 'New chat'}</b></div><div className="topbar-right"><span className={`connection-indicator ${apiOnline === false ? 'offline' : ''}`}><i /> {apiOnline === null ? 'System: checking' : apiOnline ? 'System: online' : 'System: offline'}</span><button className="top-theme quiet-icon" aria-label="Toggle theme" onClick={() => setDark((v) => !v)}>{dark ? <Sun size={17} /> : <Moon size={17} />}</button><div className="account-chip" title={user.email}><span className="account-initial">{user.name.slice(0,1).toUpperCase()}</span><span className="account-details"><b>{user.name}</b><small>{user.email}</small></span></div><button className="logout-button" onClick={async () => { await signOut(); }} title="Log out">Log out</button></div></header>
+    <main className="main-area"><header className="topbar"><button className="quiet-icon mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open navigation"><Menu size={19} /></button><div className="breadcrumb"><span>Workspace</span><span className="breadcrumb-slash">/</span><b>{section === 'documents' ? 'Documents' : conversationId ? 'Conversation' : 'New chat'}</b></div><div className="topbar-right"><span className={`connection-indicator ${apiOnline === false ? 'offline' : ''}`}><i /> {apiOnline === null ? 'System: checking' : apiOnline ? 'System: online' : 'System: offline'}</span><button className="top-theme quiet-icon" aria-label="Toggle theme" onClick={() => setDark((v) => !v)}>{dark ? <Sun size={17} /> : <Moon size={17} />}</button><div className="account-chip" title={user.email || 'Guest workspace'}><span className="account-initial">{user.name.slice(0,1).toUpperCase()}</span><span className="account-details"><b>{user.name}</b><small>{user.guest ? 'Browser workspace' : user.email}</small></span></div>{user.guest ? <button className="logout-button" onClick={openSignIn}>Sign in</button> : <button className="logout-button" onClick={async () => { await signOut(); }} title="Log out">Log out</button>}</div></header>
       <div className="page-wrap">
         {error && <div className="error-banner"><CircleAlert size={17} /><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss error"><X size={16} /></button></div>}
         {section === 'documents' ? <section className="library-page">
@@ -344,8 +351,4 @@ function Composer({ question, setQuestion, send, selected, documents, busy, onFi
   const activeDocs = documents.filter((doc) => selected.includes(doc.documentId));
   return <div className="composer-area"><div className="composer-context"><button className="add-file-action" onClick={onFiles}><Upload size={13} /> Add files</button>{activeDocs.slice(0, 2).map((doc) => <span className="active-file-pill" key={doc.documentId}><FileText size={12} />{doc.originalName} active</span>)}{activeDocs.length > 2 && <span className="more-files-pill">+{activeDocs.length - 2} more</span>}</div><div className="composer-box"><textarea value={question} onChange={(e) => setQuestion(e.target.value)} disabled={busy} placeholder={'Ask anything about your documents... (e.g. "What are the core concepts mentioned?")'} rows={1} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} /><button className="send-button" disabled={!question.trim() || busy || !selected.length} onClick={send} aria-label="Send message">{busy ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></div><div className="composer-hint">Press <kbd>Enter</kbd> to send, <kbd>Shift + Enter</kbd> for a new line <span>·</span> Powered by Documind AI</div></div>;
 }
-
-
-
-
 

@@ -19,6 +19,7 @@ import mammoth from 'mammoth';
 import { GoogleGenAI } from '@google/genai';
 import rateLimit from 'express-rate-limit';
 import { createHash } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import cookieParser from 'cookie-parser';
@@ -26,9 +27,10 @@ import cookieParser from 'cookie-parser';
 import Document from './models/Document.js';
 import Chat from './models/Chat.js';
 import User from './models/User.js';
-import { cookieOptions, requireAuth } from './middleware/auth.js';
+import { cookieOptions } from './middleware/auth.js';
 
 const app = express();
+const guestSigningKey = process.env.JWT_SECRET?.length >= 32 ? process.env.JWT_SECRET : randomBytes(32).toString('hex');
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -116,7 +118,19 @@ app.post('/api/auth/login', authLimiter, asyncRoute(async (req, res) => {
     res.json({ user: { id: user.id, name: user.name, email: user.email } });
 }));
 
-app.get('/api/auth/me', requireAuth, (req, res) => res.json({ user: { id: req.user.id, name: req.user.name, email: req.user.email } }));
+app.get('/api/auth/me', (req, res) => {
+    const token = req.cookies?.documind_session;
+    if (token && process.env.JWT_SECRET) {
+        try {
+            const payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+            return User.findById(payload.sub).then((user) => {
+                if (user) return res.json({ user: { id: user.id, name: user.name, email: user.email, guest: false } });
+                return res.status(401).json({ error: 'Session is no longer valid.' });
+            });
+        } catch { /* Continue as a guest. */ }
+    }
+    res.json({ user: { name: 'Guest', email: '', guest: true } });
+});
 app.post('/api/auth/logout', asyncRoute(async (req, res) => {
     const token = req.cookies?.documind_session;
     res.clearCookie('documind_session', cookieOptions());
@@ -130,7 +144,25 @@ app.post('/api/auth/logout', asyncRoute(async (req, res) => {
     }
     res.json({ ok: true });
 }));
-app.use('/api', (req, res, next) => req.path.startsWith('/auth/') || req.path === '/auth' || req.path === '/health' ? next() : requireAuth(req, res, next));
+app.use('/api', asyncRoute(async (req, res, next) => {
+    if (req.path.startsWith('/auth/') || req.path === '/auth' || req.path === '/health') return next();
+    const token = req.cookies?.documind_session;
+    if (token && process.env.JWT_SECRET) {
+        try {
+            const payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+            const user = await User.findById(payload.sub).select('_id name email +sessionVersion');
+            if (user && (payload.ver ?? 0) === user.sessionVersion) { req.user = user; return next(); }
+        } catch { /* Invalid account cookies fall back to the browser guest workspace. */ }
+    }
+    let guestId;
+    try { guestId = jwt.verify(req.cookies?.documind_guest || '', guestSigningKey, { algorithms: ['HS256'] }).sub; } catch { guestId = null; }
+    if (!/^[0-9a-f]{24}$/i.test(guestId || '')) {
+        guestId = new mongoose.Types.ObjectId().toString();
+        res.cookie('documind_guest', jwt.sign({}, guestSigningKey, { subject: guestId, expiresIn: '30d' }), { ...cookieOptions(), maxAge: 30 * 24 * 60 * 60 * 1000 });
+    }
+    req.user = { _id: new mongoose.Types.ObjectId(guestId), id: guestId, name: 'Guest', email: '', guest: true };
+    next();
+}));
 
 // --------------------
 // File Upload Configuration
@@ -222,6 +254,53 @@ const genAI = process.env.GEMINI_API_KEY
         }
     })
     : null;
+
+async function ocrPdfWithGemini(filePath, totalPages) {
+    if (!genAI) {
+        throw new Error('This PDF appears to be scanned, but OCR is unavailable. Configure GEMINI_API_KEY and try again.');
+    }
+
+    let uploadedFile;
+    try {
+        const pdf = await fs.readFile(filePath);
+        const parts = [{ text: `Perform OCR on this PDF. Return the recognized text verbatim, preserving reading order and line breaks. Do not summarize, interpret, or add text. Include every page, including pages with little or no text, using exactly this marker before each page: [[PAGE 1]], [[PAGE 2]], and so on. There are ${totalPages} pages; use the actual PDF page numbers. If a page has no readable text, return an empty page section.` }];
+        if (pdf.length <= 20 * 1024 * 1024) {
+            parts.unshift({ inlineData: { mimeType: 'application/pdf', data: pdf.toString('base64') } });
+        } else {
+            uploadedFile = await genAI.files.upload({ file: filePath, config: { mimeType: 'application/pdf' } });
+            if (!uploadedFile?.uri) throw new Error('Gemini could not accept the PDF for OCR.');
+            parts.unshift({ fileData: { fileUri: uploadedFile.uri, mimeType: 'application/pdf' } });
+        }
+
+        const result = await generateWithRetry(() => genAI.models.generateContent({
+            model: GEMINI_MODEL,
+            contents: [{ role: 'user', parts }],
+            config: { temperature: 0, maxOutputTokens: 65536 }
+        }));
+        const raw = result.text || '';
+        const recognized = new Map();
+        const marker = /\[\[PAGE\s+(\d+)\]\]([\s\S]*?)(?=\[\[PAGE\s+\d+\]\]|$)/gi;
+        for (const match of raw.matchAll(marker)) {
+            const page = Number(match[1]);
+            if (page >= 1 && page <= totalPages) recognized.set(page, match[2].trim());
+        }
+        if (!recognized.size && raw.trim()) recognized.set(1, raw.trim());
+        const pages = [...recognized.entries()].sort(([a], [b]) => a - b).map(([page, text]) => ({ page, text }));
+        if (!pages.some((page) => clean(page.text))) {
+            throw new Error('OCR did not find readable text in this PDF.');
+        }
+        return pages;
+    } catch (error) {
+        if (error.message?.includes('OCR')) throw error;
+        console.error('PDF OCR error:', error.message);
+        throw new Error('OCR could not process this scanned PDF. Check the Gemini API configuration and try again.');
+    } finally {
+        if (uploadedFile?.name) {
+            try { await genAI.files.delete({ name: uploadedFile.name }); }
+            catch (error) { console.warn('Could not remove temporary OCR file from Gemini:', error.message); }
+        }
+    }
+}
 
 function createChatPerformanceLogger(req, res) {
     const startedAt = performance.now();
@@ -423,9 +502,25 @@ async function extract(file) {
 
         if (!pages.length && clean(data.text)) pages.push({ text: data.text, page: 1 });
 
+        const totalPages = data.numpages || pages.length;
+        const extractedCharacters = pages.reduce((sum, page) => sum + clean(page.text).length, 0);
+        const sparsePages = pages.filter((page) => clean(page.text).length < 40).length;
+        const needsOcr = extractedCharacters < 80 || (totalPages > 1 && extractedCharacters < 500 && sparsePages / totalPages >= 0.5);
+        if (needsOcr) {
+            const ocrPages = await ocrPdfWithGemini(file.path, totalPages);
+            const byPage = new Map(ocrPages.map((page) => [page.page, page.text]));
+            for (const page of pages) {
+                if (clean(page.text).length < 40 && byPage.has(page.page)) page.text = byPage.get(page.page);
+            }
+            for (const page of ocrPages) {
+                if (!pages.some((existing) => existing.page === page.page)) pages.push(page);
+            }
+            pages.sort((a, b) => a.page - b.page);
+        }
+
         return {
             pages,
-            totalPages: data.numpages || pages.length
+            totalPages
         };
     }
 
@@ -496,7 +591,7 @@ async function indexDocument(doc, filePath) {
     if (path.extname(doc.originalName).toLowerCase() === '.pdf' && extractedCharacters < 500) {
         console.warn(
             `[INGEST] Low extracted text for ${doc.originalName} (${extractedCharacters} chars); ` +
-            'the PDF may contain scans or image-only content and needs OCR to search that content.'
+            'the PDF may contain scans or image-only content.'
         );
     }
 
@@ -505,7 +600,7 @@ async function indexDocument(doc, filePath) {
     if (!chunks.length) {
         throw new Error(
             'No readable text was found in this document. ' +
-            'If this is a scanned PDF, OCR is required.'
+            'The PDF may be scanned or image-only; OCR did not find readable text.'
         );
     }
 

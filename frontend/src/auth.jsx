@@ -12,15 +12,17 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
   useEffect(() => {
-    authApi.get('/auth/me').then(({ data }) => setUser(data.user)).catch(() => setUser(null)).finally(() => setLoading(false));
-    const expire = () => setUser(null);
+    authApi.get('/auth/me').then(({ data }) => setUser(data.user)).catch(() => setUser({ name: 'Guest', email: '', guest: true })).finally(() => setLoading(false));
+    const expire = () => setUser({ name: 'Guest', email: '', guest: true });
     window.addEventListener('documind-session-expired', expire);
     return () => window.removeEventListener('documind-session-expired', expire);
   }, []);
   async function signIn(email, password) { const { data } = await authApi.post('/auth/login', { email, password }); setUser(data.user); }
   async function register(name, email, password) { const { data } = await authApi.post('/auth/register', { name, email, password }); setUser(data.user); }
-  async function signOut() { try { await authApi.post('/auth/logout'); } finally { setUser(null); } }
-  return <AuthContext.Provider value={{ user, loading, signIn, register, signOut }}>{children}</AuthContext.Provider>;
+  async function signOut() { try { await authApi.post('/auth/logout'); } finally { setUser({ name: 'Guest', email: '', guest: true }); } }
+  function continueAsGuest() { setUser({ name: 'Guest', email: '', guest: true }); }
+  function openSignIn() { setUser(null); }
+  return <AuthContext.Provider value={{ user, loading, signIn, register, signOut, continueAsGuest, openSignIn }}>{children}</AuthContext.Provider>;
 }
 
 export function AuthGate({ children }) {
@@ -32,7 +34,7 @@ export function AuthGate({ children }) {
 }
 
 function AuthPage({ registering, setRegistering }) {
-  const { signIn, register } = useAuth();
+  const { signIn, register, continueAsGuest } = useAuth();
   const [name, setName] = useState(''); const [email, setEmail] = useState('');
   const [password, setPassword] = useState(''); const [confirm, setConfirm] = useState('');
   const [visible, setVisible] = useState(false); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
@@ -56,5 +58,6 @@ function AuthPage({ registering, setRegistering }) {
       <button className="auth-submit" disabled={busy}>{busy ? <LoaderCircle className="auth-spin" size={17} /> : registering ? <UserPlus size={17} /> : <LogIn size={17} />}{registering ? 'Create account' : 'Sign in'}</button>
     </form>
     <p className="auth-switch">{registering ? 'Already have an account?' : 'New to DocuMind?'} <button onClick={() => { setError(''); setRegistering(v => !v); }}>{registering ? 'Sign in' : 'Create an account'}</button></p>
-  </section><p className="auth-privacy">Your documents and conversations are private to your account.</p></main>;
+    <button type="button" className="guest-button" onClick={continueAsGuest}>Continue without an account</button>
+  </section><p className="auth-privacy">Guest data stays in this browser. Sign in to keep a separate personal workspace.</p></main>;
 }
